@@ -122,25 +122,23 @@ func (l *Ledger) Reserve(shipmentID string, massKG float64) error {
 		return fmt.Errorf("quota: 预留量必须为正, 收到 %.3f", massKG)
 	}
 
-	l.mu.RLock()
-	remaining := l.capacityKG - l.reservedKG
-	seq := l.seq
-	l.mu.RUnlock()
+	// 容量校验与扣减记账必须在同一把写锁内完成：若在两者之间释放锁，
+	// 多个并发请求会读到同一份剩余额度、全部通过校验、再各自扣减，
+	// 累计预留量随即突破上限（check-then-act）。
+	// 凭证序号取本次记账后的 seq，与本次预留一一对应，因此凭证计算
+	// 同样在锁内完成；单次耗时有限，串行化不会成为瓶颈。
+	l.mu.Lock()
+	defer l.mu.Unlock()
 
+	remaining := l.capacityKG - l.reservedKG
 	if remaining < massKG {
-		l.mu.Lock()
 		l.rejects++
-		l.mu.Unlock()
 		return fmt.Errorf("%w: 需要 %.3fkg, 剩余 %.3fkg", model.ErrQuotaInsufficient,
 			massKG, remaining)
 	}
 
-	// 凭证计算不触及共享状态，放到锁外以缩短持锁时间
-	voucher := voucherFor(shipmentID, massKG, seq+1)
-
-	l.mu.Lock()
-	defer l.mu.Unlock()
 	l.seq++
+	voucher := voucherFor(shipmentID, massKG, l.seq)
 	l.reservedKG += massKG
 	l.byShipment[shipmentID] += massKG
 	l.vouchers[shipmentID] = voucher
